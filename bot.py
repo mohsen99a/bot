@@ -36,6 +36,13 @@ ALLOWED_USER_IDS = {
 PORT = int(os.environ.get("PORT", 8000))
 WEBHOOK_URL = os.environ.get("WEBHOOK_URL", "").rstrip("/")
 
+# ─── Logging ──────────────────────────────────────────────────────────────────
+logging.basicConfig(
+    format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
+    level=logging.INFO,
+)
+log = logging.getLogger("chatbot")
+
 # ─── Validate required env vars ───────────────────────────────────────────────
 _missing = [v for v in ("BOT_TOKEN", "OPENAI_API_KEY") if not os.environ.get(v)]
 if _missing:
@@ -64,13 +71,6 @@ log.info(
 )
 
 MAX_HISTORY = 20  # max messages per user kept in memory
-
-# ─── Logging ──────────────────────────────────────────────────────────────────
-logging.basicConfig(
-    format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
-    level=logging.INFO,
-)
-log = logging.getLogger("chatbot")
 
 # ─── OpenAI client ────────────────────────────────────────────────────────────
 ai = OpenAI(api_key=OPENAI_API_KEY, base_url=OPENAI_BASE_URL)
