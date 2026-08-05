@@ -24,7 +24,7 @@ from telegram.ext import (
 )
 
 # ─── Config ───────────────────────────────────────────────────────────────────
-BOT_TOKEN = os.environ["BOT_TOKEN"]
+BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
 OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY", "")
 OPENAI_BASE_URL = os.environ.get("OPENAI_BASE_URL", "https://api.openai.com/v1")
 DEFAULT_MODEL = os.environ.get("DEFAULT_MODEL", "gpt-4o-mini")
@@ -35,6 +35,33 @@ ALLOWED_USER_IDS = {
 }
 PORT = int(os.environ.get("PORT", 8000))
 WEBHOOK_URL = os.environ.get("WEBHOOK_URL", "").rstrip("/")
+
+# ─── Validate required env vars ───────────────────────────────────────────────
+_missing = [v for v in ("BOT_TOKEN", "OPENAI_API_KEY") if not os.environ.get(v)]
+if _missing:
+    _msg = (
+        "FATAL: Missing required environment variables: "
+        + ", ".join(_missing)
+        + "\n"
+        + "Set them in Railway → Variables tab:\n"
+        + "  BOT_TOKEN       — from @BotFather\n"
+        + "  OPENAI_API_KEY   — your API key\n"
+        + "  ALLOWED_USER_IDS — your Telegram user ID\n"
+    )
+    print(_msg)
+    import sys
+    sys.exit(1)
+
+log.info(
+    "Config loaded → BOT_TOKEN=%s..., OPENAI_BASE_URL=%s, MODEL=%s, "
+    "ALLOWED=%s, PORT=%s, WEBHOOK=%s",
+    BOT_TOKEN[:8] + "...",
+    OPENAI_BASE_URL,
+    DEFAULT_MODEL,
+    list(ALLOWED_USER_IDS) or "EVERYONE",
+    PORT,
+    WEBHOOK_URL or "(polling mode)",
+)
 
 MAX_HISTORY = 20  # max messages per user kept in memory
 
