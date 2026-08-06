@@ -13,6 +13,7 @@ A minimal Telegram bot that:
 import os
 import io
 import logging
+import asyncio
 from collections import defaultdict
 
 from openai import OpenAI
@@ -48,32 +49,18 @@ log = logging.getLogger("chatbot")
 # ─── Validate required env vars ───────────────────────────────────────────────
 _missing = [v for v in ("BOT_TOKEN", "OPENAI_API_KEY") if not os.environ.get(v)]
 if _missing:
-    _msg = (
-        "FATAL: Missing required environment variables: "
-        + ", ".join(_missing)
-        + "\n"
-        + "Set them in Railway → Variables tab:\n"
-        + "  BOT_TOKEN       — from @BotFather\n"
-        + "  OPENAI_API_KEY   — your API key\n"
-        + "  ALLOWED_USER_IDS — your Telegram user ID\n"
+    print(
+        f"FATAL: Missing: {', '.join(_missing)}\n"
+        "Set them in Railway → Variables tab."
     )
-    print(_msg)
     import sys
     sys.exit(1)
 
-log.info(
-    "Config loaded → BOT_TOKEN=%s..., OPENAI_BASE_URL=%s, MODEL=%s, "
-    "ALLOWED=%s, PORT=%s, WEBHOOK=%s",
-    BOT_TOKEN[:8] + "...",
-    OPENAI_BASE_URL,
-    DEFAULT_MODEL,
-    list(ALLOWED_USER_IDS) or "EVERYONE",
-    PORT,
-    WEBHOOK_URL or "(polling mode)",
-)
+log.info("Bot starting | model=%s | base_url=%s", DEFAULT_MODEL, OPENAI_BASE_URL)
 
-MAX_HISTORY = 20  # max messages per user kept in memory
-MAX_FILE_SIZE_MB = 20  # max file size allowed
+MAX_HISTORY = 20
+MAX_FILE_SIZE_MB = 20
+MAX_FILE_CONTENT_CHARS = 8000
 
 # ─── OpenAI client ────────────────────────────────────────────────────────────
 ai = OpenAI(api_key=OPENAI_API_KEY, base_url=OPENAI_BASE_URL)
@@ -82,15 +69,36 @@ ai = OpenAI(api_key=OPENAI_API_KEY, base_url=OPENAI_BASE_URL)
 contexts: dict[int, list[dict]] = defaultdict(list)
 
 
+# ─── Authorization ─────────────────────────────────────────────────────────────
+def is_allowed(user_id: int) -> bool:
+    if not ALLOWED_USER_IDS:
+        return True
+    return user_id in ALLOWED_USER_IDS
+
+
+def get_context(user_id: int) -> list[dict]:
+    return contexts[user_id]
+
+
+def reset_context(user_id: int) -> None:
+    contexts[user_id] = []
+
+
 # ─── File extraction ──────────────────────────────────────────────────────────
+TEXT_EXTS = frozenset({
+    "txt", "md", "py", "js", "json", "csv", "xml", "yaml", "yml",
+    "toml", "ini", "cfg", "conf", "sh", "bash", "log", "html", "css",
+    "sql", "env", "rst", "tex", "java", "c", "cpp", "h", "hpp",
+    "go", "rs", "rb", "php", "ts", "tsx", "jsx", "vue", "svelte",
+})
+
+
 def extract_text_from_file(file_data: bytes, filename: str) -> str:
     """Extract readable text from various document formats."""
     ext = filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
 
     # Plain text files — decode directly
-    if ext in ("txt", "md", "py", "js", "json", "csv", "xml", "yaml", "yml",
-               "toml", "ini", "cfg", "sh", "bash", "log", "html", "css", "sql",
-               "env", "cfg", "conf", "rst", "tex", ""):
+    if ext in TEXT_EXTS or ext == "":
         for encoding in ("utf-8", "latin-1", "cp1252"):
             try:
                 return file_data.decode(encoding)
@@ -98,7 +106,7 @@ def extract_text_from_file(file_data: bytes, filename: str) -> str:
                 continue
         return file_data.decode("utf-8", errors="replace")
 
-    # CSV — handle through stdlib
+    # CSV — structured output
     if ext == "csv":
         try:
             text = file_data.decode("utf-8", errors="replace")
@@ -106,9 +114,9 @@ def extract_text_from_file(file_data: bytes, filename: str) -> str:
             reader = csv.reader(io.StringIO(text))
             return "\n".join(" | ".join(row) for row in reader)
         except Exception:
-            return text
+            return file_data.decode("utf-8", errors="replace")
 
-    # JSON — try to parse and pretty-print
+    # JSON — pretty-print
     if ext == "json":
         try:
             import json
@@ -124,13 +132,15 @@ def extract_text_from_file(file_data: bytes, filename: str) -> str:
             doc = Document(io.BytesIO(file_data))
             return "\n\n".join(p.text for p in doc.paragraphs if p.text.strip())
         except ImportError:
-            return ("📎 فایل .docx دریافت شد اما کتابخانه python-docx نصب نیست.\n"
-                    "برای پشتیبانی، در requirements.txt اضافه کنید: python-docx")
+            return ("⚠️ فایل .docx دریافت شد اما python-docx نصب نیست.\n"
+                    "به requirements.txt اضافه کنید: python-docx")
+        except Exception as e:
+            return f"⚠️ خطا در خواندن docx: {e}"
 
-    #  PDF
+    # PDF
     if ext == "pdf":
         try:
-            import fitz  # PyMuPDF
+            import fitz
             doc = fitz.open(stream=file_data, filetype="pdf")
             parts = []
             for page in doc:
@@ -140,10 +150,12 @@ def extract_text_from_file(file_data: bytes, filename: str) -> str:
             doc.close()
             return "\n\n".join(parts) if parts else "(PDF بدون متن قابل استخراج)"
         except ImportError:
-            return ("⚠️ فایل PDF دریافت شد اما کتابخانه PyMuPDF نصب نیست.\n"
-                                "در requirements.txt اضافه کنید: PyMuPDF")
+            return ("⚠️ فایل PDF دریافت شد اما PyMuPDF نصب نیست.\n"
+                    "به requirements.txt اضافه کنید: PyMuPDF")
+        except Exception as e:
+            return f"⚠️ خطا در خواندن PDF: {e}"
 
-    # Fallback: try plain utf-8
+    # Fallback: try decode
     try:
         return file_data.decode("utf-8")
     except UnicodeDecodeError:
@@ -155,24 +167,26 @@ def extract_text_from_file(file_data: bytes, filename: str) -> str:
     return "[متن فایل قابل خواندن نبود]"
 
 
-# ─── Authorization check ────────────────────────────────────────────────────────
-def is_allowed(user_id: int) -> bool:
-    if not ALLOWED_USER_IDS:
-        return True
-    return user_id in ALLOWED_USER_IDS
+# ─── API call helper (run sync in thread) ─────────────────────────────────────
+async def call_ai(messages: list[dict]) -> str:
+    """Call OpenAI API in a background thread to avoid blocking the event loop."""
+    def _sync_call():
+        response = ai.chat.completions.create(
+            model=DEFAULT_MODEL,
+            messages=messages,
+            temperature=0.7,
+        )
+        return response.choices[0].message.content
+
+    return await asyncio.to_thread(_sync_call)
 
 
-def get_context(user_id: int) -> list[dict]:
-    return contexts[user_id]
-
-
-def reset_context(user_id: int) -> None:
-    contexts[user_id] = []
-
-
-# ─── Helpers ────────────────────────────────────────────────────────────────────
+# ─── Reply helper ─────────────────────────────────────────────────────────────
 async def _reply_long(update: Update, reply: str) -> None:
     """Send reply, splitting if > 4096 chars."""
+    if not reply or not reply.strip():
+        await update.message.reply_text("(پاسخ خالی بود)")
+        return
     if len(reply) <= 4096:
         await update.message.reply_text(reply)
     else:
@@ -180,12 +194,7 @@ async def _reply_long(update: Update, reply: str) -> None:
             await update.message.reply_text(reply[i:i + 4000])
 
 
-def _format_file_message(filename: str, content: str) -> str:
-    """Wrap extracted content into a user message for the API."""
-    return f"[USER UPLOADED FILE: {filename}]\n{content}"
-
-
-# ─── Handlers ────────────────────────────────────────────────────────────────────
+# ─── Handlers ─────────────────────────────────────────────────────────────────
 async def start(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     if not is_allowed(user.id):
@@ -227,22 +236,17 @@ async def chat(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
     messages = get_context(user.id)
     messages.append({"role": "user", "content": text})
 
+    # Trim history
     if len(messages) > MAX_HISTORY:
         contexts[user.id] = messages[-MAX_HISTORY:]
         messages = contexts[user.id]
 
     try:
-        response = ai.chat.completions.create(
-            model=DEFAULT_MODEL,
-            messages=messages,
-            temperature=0.7,
-        )
-        reply = response.choices[0].message.content
+        reply = await call_ai(messages)
         messages.append({"role": "assistant", "content": reply})
         await _reply_long(update, reply)
-
     except Exception as e:
-        log.error("API error: %s", e)
+        log.error("API error: %s", e, exc_info=True)
         await update.message.reply_text(
             "❌ خطا در ارتباط با سرور هوش مصنوعی.\n"
             f"جزئیات: {e}"
@@ -257,7 +261,11 @@ async def handle_document(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
         return
 
     doc = update.message.document
+    if not doc:
+        return
+
     filename = doc.file_name or "unnamed"
+    caption = update.message.caption or ""
 
     # Size check
     if doc.file_size and doc.file_size > MAX_FILE_SIZE_MB * 1024 * 1024:
@@ -267,67 +275,69 @@ async def handle_document(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    # Any caption? treat as question about the file
-    caption = update.message.caption or ""
-
     await update.message.chat.send_action("typing")
 
-    # Download file
+    # Download file to memory
     try:
-        file_bytes = io.BytesIO()
         tg_file = await doc.get_file()
-        await tg_file.download_to_memory(file_bytes)
-        file_data = file_bytes.getvalue()
+        file_bytes = await tg_file.download_as_bytearray()
+        file_data = bytes(file_bytes)
     except Exception as exc:
-        log.error("Download failed for %s: %s", filename, exc)
-        await update.message.reply_text("❌ دانلود فایل ناموفق بود. دوباره تلاش کنید.")
+        log.error("Download failed for %s: %s", filename, exc, exc_info=True)
+        await update.message.reply_text(
+            f"❌ دانلود فایل ناموفق بود.\nجزئیات: {exc}"
+        )
         return
 
-    file_size_mb = len(file_data) / 1024 / 1024
-    extracted = extract_text_from_file(file_data, filename)
+    log.info("File received: %s (%.1f KB)", filename, len(file_data) / 1024)
+
+    # Extract text (run in thread for large files)
+    try:
+        extracted = await asyncio.to_thread(
+            extract_text_from_file, file_data, filename
+        )
+    except Exception as exc:
+        log.error("Extraction failed: %s", exc, exc_info=True)
+        await update.message.reply_text(f"❌ خطا در استخراج متن فایل:\n{exc}")
+        return
 
     if not extracted.strip():
         await update.message.reply_text("⚠️ متنی از این فایل استخراج نشد.")
         return
 
-    log.info("File processed: %s (%.1f KB)", filename, len(file_data) / 1024)
+    file_size_kb = len(file_data) / 1024
+
+    # Build prompt
+    content = extracted[:MAX_FILE_CONTENT_CHARS]
+    if len(extracted) > MAX_FILE_CONTENT_CHARS:
+        content += "\n[... محتوای فایل کوتاه شد ...]"
+
+    prompt = f"[کاربر فایل آپلود کرد: {filename} ({file_size_kb:.0f} KB)]\n\n{content}"
+    if caption:
+        prompt += f"\n\n[سوال کاربر درباره این فایل: {caption}]"
 
     messages = get_context(user.id)
-
-    # Add file content to context
-    prompt = (
-        f"[User uploaded a file: {filename} ({file_size_mb:.1f}MB)]\n\n"
-        f"{extracted[:8000]}"
-        + ("\n[... content truncated (file too large) ...]" if len(extracted) > 8000 else "")
-    )
-    if caption:
-        prompt += f"\n\n[User's question about this file: {caption}]"
-
     messages.append({"role": "user", "content": prompt})
 
+    # Trim history
     if len(messages) > MAX_HISTORY:
         contexts[user.id] = messages[-MAX_HISTORY:]
         messages = contexts[user.id]
 
     # Call API
     try:
-        response = ai.chat.completions.create(
-            model=DEFAULT_MODEL,
-            messages=messages,
-            temperature=0.7,
-        )
-        reply = response.choices[0].message.content
+        reply = await call_ai(messages)
         messages.append({"role": "assistant", "content": reply})
 
-        status = (
-            f"📄 *{filename}* ({file_size_mb:.1f}MB)\n"
-            + (f"کپشن: {caption}\n\n" if caption else "")
-            + reply
-        )
-        await _reply_long(update, status)
+        header = f"📄 {filename} ({file_size_kb:.0f} KB)\n"
+        if caption:
+            header += f"سوال: {caption}\n"
+        header += "\n"
+
+        await _reply_long(update, header + reply)
 
     except Exception as es:
-        log.error("API error (file): %s", es)
+        log.error("API error (file): %s", es, exc_info=True)
         await update.message.reply_text(f"❌ خطا هنگام پردازش فایل:\n{es}")
 
 
@@ -335,10 +345,15 @@ async def handle_document(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
 def main():
     app = Application.builder().token(BOT_TOKEN).build()
 
+    # Commands
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("clear", clear))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, chat))
+
+    # Documents (files) — must be BEFORE the catch-all text handler
     app.add_handler(MessageHandler(filters.Document.ALL, handle_document))
+
+    # Text messages (catch-all, no commands)
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, chat))
 
     if WEBHOOK_URL:
         log.info("Starting in Webhook mode → %s/webhook", WEBHOOK_URL)
